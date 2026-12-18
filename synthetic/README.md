@@ -13,10 +13,9 @@ and put new logic in the other files.
 
 ```bash
 ./run_synthetic_experiments.sh   # both ablation runs and every figure
-./run_synthetic_tests.sh         # the unit tests (run_tests.py; --only <substring>, --list)
 ```
 
-The drivers activate the `dmdc_variants` env, `cd` into `synthetic/` and export `OMP_NUM_THREADS=1` (the per-step
+The driver activates the `dmdc_variants` env, `cd`s into `synthetic/` and exports `OMP_NUM_THREADS=1` (the per-step
 simulation loop is BLAS-thread bound) and `MPLBACKEND=Agg`. Scripts are run from inside `synthetic/`. Use
 `--n-jobs 12` for ablation runs on the shared node.
 
@@ -46,7 +45,6 @@ Runs and their figures are named by dip depth (`delta0.15`, `delta0.5`) unless `
 | `methods.py` | the four estimators, fitted one member at a time on identity EOFs |
 | `run_ablation_studies.py` | fits and scores every level → `results/<run>/` |
 | `plot_ablation_run_results.py` | sweep, phase-diagram, slow-mode-shape and forcing-change figures → `figures/ablations/<run>/` or `compare_<run>_vs_<run>/`; with several runs the first is solid with its interquartile band and the others dotted medians; no captions |
-| `plot_style.py` | shared matplotlib style of the results figures |
 
 ## Reference system (`Config` defaults)
 
