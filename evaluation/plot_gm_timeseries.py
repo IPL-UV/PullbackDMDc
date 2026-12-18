@@ -4,15 +4,23 @@ import time
 import pickle as pkl
 from utils.data_utils import load_truncated_prediction, load_truth
 from evaluation.utils.metrics import global_mean, global_mean_flat, coord_to_dtindex, smooth_truth
+from evaluation.utils.bootstrap import member_bootstrap_rmsd, paired_difference
+from evaluation.utils.style import CLIM_VARS_ON_FIG, METHOD_NAMES_ON_FIG, display_model_name, set_font_sizes
 from utils.params import esms, method_names, colors, year_ranges, lags
 import matplotlib.pyplot as plt
 import math
 import matplotlib.patches as mpatches
 import matplotlib.lines as mlines
+import matplotlib.dates as mdates
 from matplotlib.ticker import MaxNLocator
 import pandas as pd
 from utils.params import method_markers
-from utils.params import artifact_root, pdf_root, requested_lags, requested_year_ranges
+from utils.params import (pdf_root, requested_lags, requested_year_ranges, requested_clim_vars,
+                          run_suffixes, results_dir, regions, region_vars)
+
+# Prints at ~7/8/9/10 pt when included at \textwidth (figure saves ~19.7 in wide).
+FS_TICK, FS_LABEL, FS_TITLE, FS_SUPTITLE = 22, 25, 28, 31
+set_font_sizes(FS_TICK, FS_LABEL, FS_TITLE, FS_SUPTITLE)
 esms = esms[1:] # Exclude obs for this figure
 
 ###########################################
@@ -22,14 +30,161 @@ lags=[3]
 year_ranges=[(1850, 2014), (1950, 2014)]
 ###########################################
 
-clim_vars_on_fig = {'tas_ocean': 'OSAT', 'psl': 'SLP', 'tas': 'SAT'}
-method_names_on_fig = {'RegGMST': 'RegGMST', 'LR': 'Linear reg.','LIM': 'LIM','LIM-opt': 'LIM-opt',
-                       'PullbackDMDc': 'PullbackDMDc', 'PullbackDMDc-2d': 'PullbackDMDc(2d)', 'PullbackDMDc-3d': 'PullbackDMDc(3d)'}
-method_order_on_fig = ['RegGMST', 'LIM-opt', 'LIM',  'PullbackDMDc', 'LR', 'PullbackDMDc-2d', 'PullbackDMDc-3d']
+units = {'tas_ocean': 'K', 'tas': 'K', 'psl': 'Pa'}  # GM / regional means are in the data's units
+region_labels = {'n65': 'N of 65°N', 's65': 'S of 65°S'}
 
 
-def display_model_name(model_name):
-    return 'MPI-ESM' if model_name == 'MPI-ESM1-2-LR' else model_name
+volcanic_events = [
+    (1861, 1866, 'Makian'),
+    (1883, 1888, 'Krakatoa'),
+    (1902, 1907, 'Santa María'),
+    (1912, 1917, 'Novarupta'),
+    (1963, 1968, 'Agung'),
+    (1982, 1987, 'El Chichón'),
+    (1991, 1996, 'Pinatubo'),
+]
+
+# Pre-build volcanic mask intervals as Timestamps
+volcanic_intervals = [
+    (pd.Timestamp(f'{v_start}-01-01'), pd.Timestamp(f'{v_end}-01-01'))
+    for v_start, v_end, _ in volcanic_events
+]
+
+
+def is_in_volcanic(t):
+    return any(t_s <= t < t_e for t_s, t_e in volcanic_intervals)
+
+
+def reference_method(var):
+    return 'PullbackDMDc-2d' if var == 'psl' else 'PullbackDMDc-3d'
+
+
+ci_columns = ['var', 'model', 'period', 'method', 'n_members', 'rmsd_pct', 'ci_lo', 'ci_hi',
+              'ref_method', 'diff_vs_ref', 'diff_ci_lo', 'diff_ci_hi', 'ref_significantly_better',
+              'member_p2_5', 'member_p97_5']
+
+
+def draw_rmsd_bars(ax_bar, timeseries_model, methods, truth, time_index, var, seed):
+    """
+    Grouped bars of pooled RMSD by period (% of truth std) with member-bootstrap 95% CIs.
+    The same member resampling is used for every method and period (paired bootstrap), so the
+    CSV rows flag methods whose RMSD is significantly higher than the reference PullbackDMDc.
+    Returns one CSV row (dict) per (period, method); the caller adds 'model'.
+    """
+    tick_fontsize = FS_TICK
+    ref_method = reference_method(var)
+    n_boot = int(os.getenv('PBDMDC_N_BOOT', '2000'))
+
+    assert not np.ma.is_masked(truth)
+    truth = np.ma.getdata(truth)
+    norm_const = truth.std()
+
+    preds_all = {method: np.array(timeseries_model[method]['preds']) for method in methods}
+    n_members = {preds.shape[0] for preds in preds_all.values()}
+    assert len(n_members) == 1, f'Member counts differ across methods: {n_members}'
+    n_members = n_members.pop()
+
+    # The paired comparison needs member i to be the same realization for every method.
+    member_names = [timeseries_model[method].get('data_names') for method in methods]
+    paired = all(names is not None for names in member_names)
+    if paired:
+        assert all(list(names) == list(member_names[0]) for names in member_names), \
+            'Member order differs across methods'
+    else:
+        print('  WARNING: no data_names in timeseries pickle, member alignment unknown; '
+              'skipping significance test (rerun evaluation.compute_gm_timeseries)', flush=True)
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n_members, size=(n_boot, n_members))
+
+    t_arr = np.array(time_index)
+
+    mask_volc = np.array([is_in_volcanic(t) for t in t_arr])
+
+    period_early = (t_arr >= pd.Timestamp('1850-01-01')) & (t_arr < pd.Timestamp('1980-01-01'))
+    mask_early   = period_early & ~mask_volc
+
+    period_late  = (t_arr >= pd.Timestamp('1980-01-01')) & (t_arr < pd.Timestamp('2015-01-01'))
+    mask_late    = period_late & ~mask_volc
+
+    group_labels  = ['Volcanic\nintervals', f'{time_index[0].year}–1980\n(non-volc.)', f'1980–{time_index[-1].year}\n(non-volc.)']
+    tick_labels   = ['Volcanic', f'{time_index[0].year}–\n1980', f'1980–\n{time_index[-1].year}']  # short, for print
+    group_masks   = [mask_volc, mask_early, mask_late]
+    n_groups      = len(group_labels)
+    n_methods     = len(methods)
+
+    # Point estimates and bootstrap replicates for every (method, period) before drawing,
+    # so the reference replicates are available for the paired comparison.
+    stats = {}
+    for method in methods:
+        preds = preds_all[method]
+        for gi, mask in enumerate(group_masks):
+            if not mask.any():
+                continue
+            point, boot = member_bootstrap_rmsd(preds, truth, mask, norm_const, idx)
+            assert np.isclose(point, np.sqrt(((preds[:, mask] - truth[None, mask]) ** 2).mean()) / norm_const * 100.)
+            member_rmsd = np.sqrt(((preds[:, mask] - truth[None, mask]) ** 2).mean(axis=1)) / norm_const * 100.
+            stats[method, gi] = (point, boot, member_rmsd)
+
+    ax_bar.grid(axis='y', alpha=0.3)
+    ax_bar.set_axisbelow(True)
+
+    bar_width     = 0.8 / n_methods
+    group_centers = np.arange(n_groups)
+
+    rows = []
+    ci_top = 0.0
+    for mi, method in enumerate(methods):
+        x_pos = group_centers + (mi - (n_methods - 1) / 2) * bar_width
+        bar_vals, err_lo, err_hi = [], [], []
+        for gi in range(n_groups):
+            if (method, gi) not in stats:
+                bar_vals.append(0.0)
+                err_lo.append(0.0)
+                err_hi.append(0.0)
+                continue
+            point, boot, member_rmsd = stats[method, gi]
+            lo, hi = np.percentile(boot, [2.5, 97.5])
+            bar_vals.append(point)
+            err_lo.append(point - lo)
+            err_hi.append(hi - point)
+            ci_top = max(ci_top, hi)
+
+            diff_vs_ref, diff_lo, diff_hi, ref_better = np.nan, np.nan, np.nan, None
+            if method == ref_method:
+                diff_vs_ref = 0.0
+            elif (ref_method, gi) in stats:
+                diff_vs_ref = point - stats[ref_method, gi][0]
+                if paired:
+                    diff_lo, diff_hi, ref_better = paired_difference(boot, stats[ref_method, gi][1])
+
+            member_lo, member_hi = np.percentile(member_rmsd, [2.5, 97.5])
+            rows.append({'var': var, 'period': group_labels[gi].replace('\n', ' '), 'method': method,
+                         'n_members': n_members, 'rmsd_pct': point, 'ci_lo': lo, 'ci_hi': hi,
+                         'ref_method': ref_method, 'diff_vs_ref': diff_vs_ref,
+                         'diff_ci_lo': diff_lo, 'diff_ci_hi': diff_hi,
+                         'ref_significantly_better': ref_better,
+                         'member_p2_5': member_lo, 'member_p97_5': member_hi})
+
+        ax_bar.bar(
+            x_pos, bar_vals,
+            yerr=[err_lo, err_hi],
+            width=bar_width * 0.9,
+            color=colors[method],
+            edgecolor='black',
+            linewidth=0.4,
+            zorder=1,
+            error_kw=dict(elinewidth=0.6, capsize=1.5, ecolor='black'),
+        )
+
+    if ci_top > 0:
+        ax_bar.set_ylim(0, ci_top * 1.12)
+    ax_bar.set_xticks(group_centers)
+    ax_bar.set_xticklabels(tick_labels, fontsize=tick_fontsize)
+    ax_bar.tick_params(axis='x', labelsize=tick_fontsize)
+    ax_bar.tick_params(axis='y', labelsize=tick_fontsize)
+
+    return rows
 
 
 
@@ -102,11 +257,11 @@ def plot_timeseries_v1(timeseries, esms, method_names, colors, clim_vars_on_fig,
         #for model1 in esms:
         #    ax.plot(time_index, timeseries[model1][method_names[0]]['truth'],'--', color='gray', linewidth=1.0)
 
-        ax.set_title(f'{display_model_name(model)}: Global mean {clim_vars_on_fig[var]}', fontsize=14)
+        ax.set_title(f'{display_model_name(model)}: Global mean {clim_vars_on_fig[var]}', fontsize=FS_TITLE)
         ax.grid(True, alpha=0.3)
         ax.set_xlim(time_index[0], time_index[-1])
-        ax.tick_params(axis='x', labelrotation=45, labelsize=12)
-        ax.tick_params(axis='y', labelsize=12)
+        ax.tick_params(axis='x', labelrotation=45, labelsize=FS_TICK)
+        ax.tick_params(axis='y', labelsize=FS_TICK)
 
     # Hide unused axes
     for j in range(n_models, n_rows * n_cols):
@@ -136,7 +291,7 @@ def plot_timeseries_v1(timeseries, esms, method_names, colors, clim_vars_on_fig,
         handles=legend_handles,
         loc='lower center',
         ncols=4,
-        fontsize=12,
+        fontsize=FS_TICK,
         bbox_to_anchor=(0.5, -0.1),
     )
     fig.tight_layout(rect=[0, 0.08, 1, 1])
@@ -242,11 +397,11 @@ def plot_timeseries_v2(timeseries, esms, method_names, colors, clim_vars_on_fig,
 
         ax_ts.plot(time_index, truth_gm, '--', color='black', linewidth=2.0, zorder=2)
         ax_ts.set_title(f'{display_model_name(model)}: GM {clim_vars_on_fig[var]}, time series',
-                        fontsize=14)
+                        fontsize=FS_TITLE)
         ax_ts.grid(True, alpha=0.3)
         ax_ts.set_xlim(time_index[0], time_index[-1])
-        ax_ts.tick_params(axis='x', labelrotation=45, labelsize=12)
-        ax_ts.tick_params(axis='y', labelsize=12)
+        ax_ts.tick_params(axis='x', labelrotation=45, labelsize=FS_TICK)
+        ax_ts.tick_params(axis='y', labelsize=FS_TICK)
 
         # ── Middle panel: continuous RMSD ───────────────────────────────────
         draw_volcanic_stripes(ax_rmsd)
@@ -267,10 +422,10 @@ def plot_timeseries_v2(timeseries, esms, method_names, colors, clim_vars_on_fig,
                          linewidth=1.2, alpha=alphas.get(method, 1.0), zorder=1)
 
         ax_rmsd.set_title(f'{display_model_name(model)}: GM {clim_vars_on_fig[var]}, 3yr RMSD, %',
-                        fontsize=14)
+                        fontsize=FS_TITLE)
         ax_rmsd.grid(True, alpha=0.3)
-        ax_rmsd.tick_params(axis='x', labelrotation=45, labelsize=10)
-        ax_rmsd.tick_params(axis='y', labelsize=10)
+        ax_rmsd.tick_params(axis='x', labelrotation=45, labelsize=FS_TICK)
+        ax_rmsd.tick_params(axis='y', labelsize=FS_TICK)
 
         # ── Bottom panel: staircase RMSD ────────────────────────────────────
         draw_volcanic_stripes(ax_stair)
@@ -303,10 +458,10 @@ def plot_timeseries_v2(timeseries, esms, method_names, colors, clim_vars_on_fig,
 
         #ax_stair.set_ylabel('RMSD by intervals (%)', fontsize=10)
         ax_stair.set_title(f'{display_model_name(model)}: GM {clim_vars_on_fig[var]}, accumulated RMSD, %',
-                        fontsize=14)
+                        fontsize=FS_TITLE)
         ax_stair.grid(True, alpha=0.3)
-        ax_stair.tick_params(axis='x', labelrotation=45, labelsize=10)
-        ax_stair.tick_params(axis='y', labelsize=10)
+        ax_stair.tick_params(axis='x', labelrotation=45, labelsize=FS_TICK)
+        ax_stair.tick_params(axis='y', labelsize=FS_TICK)
 
     # Hide unused axis triplets
     for j in range(n_models, n_rows * n_cols):
@@ -344,7 +499,7 @@ def plot_timeseries_v2(timeseries, esms, method_names, colors, clim_vars_on_fig,
         handles=legend_handles,
         loc='lower center',
         ncols=5,
-        fontsize=12,
+        fontsize=FS_TICK,
         bbox_to_anchor=(0.5, -0.08),
     )
     fig.tight_layout(rect=[0, 0.06, 1, 1])
@@ -353,38 +508,23 @@ def plot_timeseries_v2(timeseries, esms, method_names, colors, clim_vars_on_fig,
 
 def plot_timeseries(timeseries, esms, method_names, colors, clim_vars_on_fig,
                     method_names_on_fig, var,
-                    panel_height_ratios=(2, 1, 1)):
+                    panel_height_ratios=(2, 1, 1), label_prefix='GM'):
     n_models = len(esms)
     n_cols = 4
     n_rows = math.ceil(n_models / n_cols)
     window_size = 12 * 3
 
-    volcanic_events = [
-        (1861, 1866, 'Makian'),
-        (1883, 1888, 'Krakatoa'),
-        (1902, 1907, 'Santa María'),
-        (1912, 1917, 'Novarupta'),
-        (1963, 1968, 'Agung'),
-        (1982, 1987, 'El Chichón'),
-        (1991, 1996, 'Pinatubo'),
-    ]
     volcanic_color = '#b0c4de'
-
-    # Pre-build volcanic mask intervals as Timestamps
-    volcanic_intervals = [
-        (pd.Timestamp(f'{v_start}-01-01'), pd.Timestamp(f'{v_end}-01-01'))
-        for v_start, v_end, _ in volcanic_events
-    ]
 
     # Keep x independent because row 3 uses categorical x; do not share y-axis
     # so each panel has independent y-scaling (especially for bottom row bar charts).
     # Add a spacer row between rows 2 and 3 so the shared x-axis of row 2 is visually separated.
-    spacer_height = 0.55
-    tick_fontsize = 10
+    spacer_height = 0.45
+    tick_fontsize = FS_TICK
     height_pattern = [panel_height_ratios[0], panel_height_ratios[1], spacer_height, panel_height_ratios[2]]
     fig, axes = plt.subplots(
         n_rows * 4, n_cols,
-        figsize=(5 * n_cols, sum(panel_height_ratios) / 5 * 10 * n_rows),
+        figsize=(5 * n_cols, sum(panel_height_ratios) / 5 * 15 * n_rows),
         sharex=False,
         sharey=False,
         squeeze=False,
@@ -415,9 +555,7 @@ def plot_timeseries(timeseries, esms, method_names, colors, clim_vars_on_fig,
                 color=volcanic_color, alpha=0.35, zorder=0, linewidth=0,
             )
 
-    def is_in_volcanic(t):
-        return any(t_s <= t < t_e for t_s, t_e in volcanic_intervals)
-
+    ci_rows = []
     for j, model in enumerate(esms):
         print(f'\nPlotting model: {model}', flush=True)
 
@@ -444,7 +582,10 @@ def plot_timeseries(timeseries, esms, method_names, colors, clim_vars_on_fig,
         ax_ts.grid(True, alpha=0.3)
         ax_ts.set_axisbelow(True)
 
-        for method in methods_plot_order:
+        # Reference PullbackDMDc drawn last so its envelope sits on top of the others.
+        ref_method = reference_method(var)
+        top_order = [m for m in methods_plot_order if m != ref_method] + [ref_method]
+        for method in top_order:
             color = colors[method]
             preds = np.array(timeseries[model][method]['preds'])
 
@@ -461,11 +602,11 @@ def plot_timeseries(timeseries, esms, method_names, colors, clim_vars_on_fig,
                 top_bounds.append((float(np.min([pred_min.min(), pred_max.min()])), float(np.max([pred_min.max(), pred_max.max()]))))
 
         ax_ts.plot(time_index, truth_gm, ':', color='black', linewidth=2.0, zorder=2)
-        ax_ts.set_title(f'{display_model_name(model)}', fontsize=14, pad=8)
+        ax_ts.set_title(f'{display_model_name(model)}', fontsize=FS_TITLE, pad=8)
         ax_ts.set_xlim(time_index[0], time_index[-1])
         ax_ts.tick_params(axis='y', labelsize=tick_fontsize)
         if col == 0:
-            ax_ts.set_ylabel(f'GM {clim_vars_on_fig[var]}', fontsize=11)
+            ax_ts.set_ylabel(f'{label_prefix} {clim_vars_on_fig[var]} ({units[var]})', fontsize=FS_LABEL)
             # Prune boundary ticks to avoid overlap with the RMSD panel when hspace=0.
             ax_ts.yaxis.set_major_locator(MaxNLocator(nbins=5, prune='lower'))
         else:
@@ -505,70 +646,27 @@ def plot_timeseries(timeseries, esms, method_names, colors, clim_vars_on_fig,
                 continue
             middle_max_bounds.append(float(np.max(rmsd * 100.)))
 
-        ax_rmsd.tick_params(axis='x', labelrotation=45, labelsize=tick_fontsize)
+        ax_rmsd.xaxis.set_major_locator(mdates.YearLocator(50))
+        ax_rmsd.tick_params(axis='x', labelsize=tick_fontsize)
         ax_rmsd.tick_params(axis='y', labelsize=tick_fontsize)
         ax_rmsd.set_xlim(time_index[0], time_index[-1])
-        ax_rmsd.set_xlabel('Year', fontsize=10)
         if col == 0:
-            ax_rmsd.set_ylabel('3yr RMSD (%)', fontsize=10)
-            # Prune boundary ticks to avoid overlap with the top panel when hspace=0.
-            ax_rmsd.yaxis.set_major_locator(MaxNLocator(nbins=5, prune='upper'))
+            ax_rmsd.set_ylabel('3yr RMSD (%)', fontsize=FS_LABEL)
+            # Prune boundary ticks: the top one meets the top panel (hspace=0), the bottom one the year labels.
+            ax_rmsd.yaxis.set_major_locator(MaxNLocator(nbins=5, prune='both'))
         else:
             ax_rmsd.tick_params(axis='y', left=False, labelleft=False)
 
         
-        # ── Bottom panel: grouped bar chart ─────────────────────────────────
-        t_arr = np.array(time_index)
-
-        mask_volc = np.array([is_in_volcanic(t) for t in t_arr])
-
-        period_early = (t_arr >= pd.Timestamp('1850-01-01')) & (t_arr < pd.Timestamp('1980-01-01'))
-        mask_early   = period_early & ~mask_volc
-
-        period_late  = (t_arr >= pd.Timestamp('1980-01-01')) & (t_arr < pd.Timestamp('2015-01-01'))
-        mask_late    = period_late & ~mask_volc
-
-        group_labels  = ['Volcanic\nintervals', f'{time_index[0].year}–1980\n(non-volc.)', f'1980–{time_index[-1].year}\n(non-volc.)']
-        group_masks   = [mask_volc, mask_early, mask_late]
-        n_groups      = len(group_labels)
-        n_methods     = len(methods_plot_order)
-
-        ax_bar.grid(axis='y', alpha=0.3)
-        ax_bar.set_axisbelow(True)
-
-        bar_width     = 0.8 / n_methods
-        group_centers = np.arange(n_groups)
-
-        for mi, method in enumerate(methods_plot_order):
-            preds = np.array(timeseries[model][method]['preds'])
-            bar_vals = []
-            for mask in group_masks:
-                if mask.any():
-                    rmsd_val = np.sqrt(
-                        ((preds[:, mask] - truth_gm[None, mask]) ** 2).mean()
-                    ) / norm_const * 100.
-                else:
-                    rmsd_val = 0.0
-                bar_vals.append(rmsd_val)
-
-            offsets  = (mi - (n_methods - 1) / 2) * bar_width
-            x_pos    = group_centers + offsets
-            ax_bar.bar(
-                x_pos, bar_vals,
-                width=bar_width * 0.9,
-                color=colors[method],
-                alpha=alphas.get(method, 1.0),
-                edgecolor='black',
-                linewidth=0.4,
-                zorder=1,
-            )
-
-        ax_bar.set_xticks(group_centers)
-        ax_bar.set_xticklabels(group_labels, fontsize=tick_fontsize)
-        ax_bar.tick_params(axis='x', labelsize=tick_fontsize)
-        ax_bar.tick_params(axis='y', labelsize=tick_fontsize)
+        # ── Bottom panel: grouped bar chart with bootstrap CIs ──────────────
+        rows = draw_rmsd_bars(ax_bar, timeseries[model], methods_plot_order, truth_gm, time_index, var,
+                              seed=20260 + j)
+        for row in rows:
+            row['model'] = model
+        ci_rows += rows
         if col == 0:
-            ax_bar.set_ylabel('RMSD by period (%)', fontsize=10)
+            ax_bar.set_ylabel('RMSD by\nperiod (%)', fontsize=FS_LABEL)
+        
 
         # Spacer row is intentionally blank.
         axes[row_base + 2, col].set_visible(False)
@@ -632,59 +730,77 @@ def plot_timeseries(timeseries, esms, method_names, colors, clim_vars_on_fig,
     legend_handles.append(
         mlines.Line2D([], [], color='black', linewidth=2.0, linestyle=':', label='Ground truth')
     )
+    legend_handles.append(
+        mlines.Line2D([], [], color='black', linestyle='none', marker='|', markersize=10,
+                      markeredgewidth=1.0, label='95% CI (member bootstrap)')
+    )
 
     fig.legend(
         handles=legend_handles,
-        loc='lower center',
+        loc='upper center',
         ncols=4,
-        fontsize=12,
-        bbox_to_anchor=(0.5, -0.03),
+        fontsize=FS_TICK,
+        bbox_to_anchor=(0.5, 0.0),
     )
     # Minimize the vertical gap so first two rows visually stack as a shared-x pair.
-    fig.tight_layout(rect=[0, 0.06, 1, 1], h_pad=0.0)
-    fig.subplots_adjust(hspace=0.0, wspace=0.10)
+    fig.tight_layout(h_pad=0.0)
+    fig.subplots_adjust(hspace=0.0, wspace=0.20)
+    fig.align_ylabels(axes[:, 0])
 
-    return fig, axes
+    return fig, axes, ci_rows
+
+def save_timeseries_figure(timeseries, var, pdf_results_dir, out_name, label_prefix='GM'):
+    fig, axes, ci_rows = plot_timeseries(timeseries, esms, method_names, colors, CLIM_VARS_ON_FIG,
+                                         METHOD_NAMES_ON_FIG, var, label_prefix=label_prefix)
+
+    out_csv = os.path.join(pdf_results_dir, f'{out_name}_rmsd_by_period_ci.csv')
+    pd.DataFrame(ci_rows, columns=ci_columns).to_csv(out_csv, index=False)
+    print(f'Saved: {out_csv}', flush=True)
+
+    out_fig = os.path.join(pdf_results_dir, f'{out_name}.pdf')
+    plt.savefig(out_fig, dpi=300, bbox_inches='tight',transparent=True)
+    plt.show()
+    plt.close()
+    print(f'Saved: {out_fig}', flush=True)
+
 
 if __name__ == '__main__':
+
+    # PBDMDC_SKIP_GM=1 makes only the regional figures (leaves gm_{var}.pdf/.csv untouched).
+    skip_gm = os.getenv('PBDMDC_SKIP_GM', '0') == '1'
 
     for lag in requested_lags(lags):
         for start_year, end_year in requested_year_ranges(year_ranges):
 
-            if lag == 3:
-                lag_suffix = ''
-            elif lag == 12:
-                lag_suffix = '_lag12'
-            else:
-                print('lag not recognized')
+            year_suffix, run_suffix = run_suffixes(lag, (start_year, end_year))
 
-            if (start_year, end_year) == (1950, 2014):
-                year_suffix = '_tier1'
-            elif (start_year, end_year) == (1850, 2014):
-                year_suffix = ''
-            else:
-                print('year range not recognized')
-
-            artifact_results_dir = os.path.join(artifact_root, 'evaluation_results', f'results{year_suffix}{lag_suffix}')
-            pdf_results_dir = os.path.join(pdf_root, f'results{year_suffix}{lag_suffix}')
+            artifact_results_dir = results_dir(year_suffix, run_suffix)
+            pdf_results_dir = os.path.join(pdf_root, f'results{year_suffix}{run_suffix}')
             os.makedirs(artifact_results_dir, exist_ok=True)
             os.makedirs(pdf_results_dir, exist_ok=True)
 
-            for var in clim_vars:
-                print(f'\n=== Plotting variable: {var} ===', flush=True)
+            for var in requested_clim_vars(clim_vars):
+                if not skip_gm:
+                    print(f'\n=== Plotting variable: {var} ===', flush=True)
 
-                # Load saved timeseries
-                in_path = os.path.join(artifact_results_dir, f'gm_timeseries_{var}.pkl')
-                with open(in_path, 'rb') as f:
-                    timeseries = pkl.load(f)
+                    # Load saved timeseries
+                    in_path = os.path.join(artifact_results_dir, f'gm_timeseries_{var}.pkl')
+                    with open(in_path, 'rb') as f:
+                        timeseries = pkl.load(f)
 
-                fig, axes = plot_timeseries(timeseries, esms, method_names, colors, clim_vars_on_fig, method_names_on_fig, var)
+                    save_timeseries_figure(timeseries, var, pdf_results_dir, f'gm_{var}')
 
-                    # for ax_col in axes[:, j]:
-                    #     ax_col.set_ylim(y_min, y_max)
+                # Regional means (R2-L374), written by compute_gm_timeseries for params.region_vars.
+                if var not in region_vars:
+                    continue
+                for region in regions:
+                    in_path = os.path.join(artifact_results_dir, f'region_timeseries_{var}_{region}.pkl')
+                    if not os.path.exists(in_path):
+                        print(f'Skipping {var} {region}: {in_path} not found', flush=True)
+                        continue
+                    print(f'\n=== Plotting variable: {var}, region: {region} ===', flush=True)
+                    with open(in_path, 'rb') as f:
+                        timeseries = pkl.load(f)
 
-                out_fig = os.path.join(pdf_results_dir, f'gm_{var}.pdf')
-                plt.savefig(out_fig, dpi=300, bbox_inches='tight',transparent=True)
-                plt.show()
-                plt.close()
-                print(f'Saved: {out_fig}', flush=True)
+                    save_timeseries_figure(timeseries, var, pdf_results_dir, f'region_{var}_{region}',
+                                           label_prefix=region_labels[region])

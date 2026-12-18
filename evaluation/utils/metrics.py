@@ -5,25 +5,9 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from scipy.stats import pearsonr
 import pandas as pd
-from evaluation.utils.taylor_diagram_plot import TaylorDiagramPlot
+from evaluation.utils.taylor_diagram_plot import TaylorDiagramPlot, _filter_inlier_coords
 import cftime
 # from evaluation.taylor import TaylorDiagram
-
-
-def _filter_inlier_coords(coords, fence_scale=1.5):
-    if coords.shape[0] < 4:
-        return coords
-
-    q1 = np.percentile(coords, 25.0, axis=0)
-    q3 = np.percentile(coords, 75.0, axis=0)
-    iqr = q3 - q1
-    lower = q1 - fence_scale * iqr
-    upper = q3 + fence_scale * iqr
-    mask = np.all((coords >= lower) & (coords <= upper), axis=1)
-
-    if np.count_nonzero(mask) >= 3:
-        return coords[mask]
-    return coords
 
 
 def spatial_rmse(preds, truth):
@@ -115,11 +99,6 @@ def trend_map(x):
         output_dtypes=[float],
     )
 
-def global_mean(data,lats):
-    # area weighting coefficients
-    sq=np.cos(np.pi*lats[:,None]/180.)
-    return (data*sq).mean(axis=(-1,-2))/((data*0+1.)*sq).mean(axis=(-1,-2))
-
 def custom_masked_array(da):
     masked_array=da.to_masked_array()
     #update mask to exclude nans and big numbers for sure
@@ -131,7 +110,6 @@ def global_mean(x, lats):
     """Global mean timeseries (mean over space)."""
 
     if isinstance(x, xr.DataArray):
-        print('hi')
         x=x.to_masked_array()
     sq=np.cos(np.pi*lats[:,None]/180.)
     x=x/np.sqrt(sq) # Scale to original units, then compute weighted mean by definition
@@ -248,7 +226,7 @@ def compute_taylor_axis_extent(td_lists, padding=0.03, percentage=98):
         (max(0.0, y_min - padding * y_span), y_max + padding * y_span),
     )
 
-def add_one_custom_plot(td_list, fig, subplot=None, legend=True, percentage=95, std_range=None, legend_kwargs=None, axis_extent=None, ax=None, corr_label_pad=0.0, corr_label_fontsize=10.0):
+def add_one_custom_plot(td_list, fig, subplot=None, legend=True, percentage=95, std_range=None, legend_kwargs=None, axis_extent=None, ax=None, corr_label_pad=0.0, corr_label_fontsize=10.0, corr_labels=None):
     ref_point=td_list[0]['std_X']
 
     if std_range is None:
@@ -264,6 +242,7 @@ def add_one_custom_plot(td_list, fig, subplot=None, legend=True, percentage=95, 
         std_range=std_range,
         corr_label_pad=corr_label_pad,
         corr_label_fontsize=corr_label_fontsize,
+        corr_labels=corr_labels,
     )
     taylor_fig.add_reference_point(ref_point,color="black",marker=".",markersize=20,linestyle="",label="Reference Data")
     taylor_fig.add_reference_line(ref_point, color="black", linestyle="--", label="_")
@@ -291,3 +270,29 @@ def add_one_custom_plot(td_list, fig, subplot=None, legend=True, percentage=95, 
     taylor_fig.graph_axes._taylor_plot = taylor_fig
     taylor_fig.graph_axes._taylor_contours = taylor_fig.contours
     return taylor_fig.graph_axes
+
+def lat_flat_from_pars(pars):
+    lat = np.asarray(pars['lat'].values if hasattr(pars['lat'], 'values') else pars['lat'])
+    nlon = int(pars['nlon'])
+    nan_mask = pars['nan_mask']
+    return np.repeat(lat[:, None], nlon, axis=1)[~nan_mask]
+
+
+def regional_mean_flat(data_flat, resc_coef_flat, lat_flat, lat_min, lat_max):
+    assert lat_flat.shape == resc_coef_flat.shape, (lat_flat.shape, resc_coef_flat.shape)
+    sel = (lat_flat >= lat_min) & (lat_flat <= lat_max)
+    assert sel.any(), f'No grid points between {lat_min} and {lat_max}'
+    return global_mean_flat(data_flat[..., sel], resc_coef_flat[sel])
+
+
+def regional_mean(x, lats, lat_min, lat_max):
+    """Same convention as global_mean (input scaled by sqrt(cos lat)), restricted to a latitude band."""
+    if isinstance(x, xr.DataArray):
+        x = x.to_masked_array()
+    lats = np.asarray(lats)
+    sel = (lats >= lat_min) & (lats <= lat_max)
+    assert sel.any(), f'No grid points between {lat_min} and {lat_max}'
+    xs = x[..., sel, :]
+    sq = np.cos(np.pi * lats[sel][:, None] / 180.)
+    xs = xs / np.sqrt(sq)
+    return (xs * sq).mean(axis=(-1, -2)) / ((xs * 0 + 1.) * sq).mean(axis=(-1, -2))

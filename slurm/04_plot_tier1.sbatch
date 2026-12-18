@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-REPO_ROOT=/home/nathan/DMDcForcedResponse
+REPO_ROOT=/home/nathan/PullbackDMDc
 export PBDMDC_DATA_ROOT=/data/databases/dmdc-variants/mmlea_v2/
 export PBDMDC_ARTIFACT_ROOT=/data/users/nate/PullbackDMDc
 export PBDMDC_PDF_ROOT="$REPO_ROOT/evaluation_results"
@@ -22,6 +22,6 @@ source /opt/ohpc/pub/miniforge3/bin/activate dmdc_variants
 cd "$REPO_ROOT"
 
 export PBDMDC_TAYLOR_MODE=raw
-python -m evaluation.plot_taylor_vis
+python -m evaluation.plot_taylor
 
 python -m evaluation.plot_gm_timeseries

@@ -1,0 +1,166 @@
+import os
+import pickle
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from evaluation.utils.style import ESM_COLORS, TIMESCALE_BANDS, display_model_name, set_font_sizes
+from evaluation.utils.timescales import zero_crossing_summary
+from utils.params import artifact_root, esms, lag_suffix_for, method_markers, pdf_root, predictions_dir, year_suffix_for
+
+# Prints at ~7/8/9/10 pt when included at \textwidth (figure saves ~11.9 in wide).
+FS_TICK, FS_LABEL, FS_TITLE, FS_SUPTITLE = 13, 15, 17, 19
+set_font_sizes(FS_TICK, FS_LABEL, FS_TITLE, FS_SUPTITLE)
+
+
+def gather_forced_fraction(base_pred_dir, clim_var, chosen_method, top_n):
+    forced_fraction_data = {model: [] for model in esms}
+
+    for chosen_model in esms:
+        model_dir = os.path.join(base_pred_dir, clim_var, chosen_model)
+        if not os.path.isdir(model_dir):
+            print(f'Skipping missing model directory: {model_dir}')
+            continue
+
+        dmd_files = sorted([
+            os.path.join(model_dir, fn)
+            for fn in os.listdir(model_dir)
+            if fn.split('_')[-1].split('.')[0] == chosen_method
+        ])
+
+        if not dmd_files:
+            print(f'No {chosen_method} files for {clim_var} / {chosen_model}')
+            continue
+
+        for dmd_file in dmd_files:
+            with open(dmd_file, 'rb') as fh:
+                dmd = pickle.load(fh)
+            dmd.compute_modes()
+
+            rotated = dmd.compute_rotated_modes(top_n=top_n)
+
+            forced_fraction = (
+                np.var(rotated['forced_time_series'], axis=0)
+                / np.var(rotated['internal_time_series'] + rotated['forced_time_series'], axis=0)
+            )
+            forced_fraction_data[chosen_model].append(forced_fraction)
+
+    return forced_fraction_data
+
+
+def plot_forced_fraction_vs_timescale(
+    row1_timescales,
+    row3_forced_fraction,
+    clim_var,
+    chosen_method,
+    results_dir,
+    smooth_sigma,
+):
+    top_n = 4
+
+    obs_model = '20CRv3'
+    method_marker = method_markers.get('PullbackDMDc-3d', 'o')
+
+    fig, axes = plt.subplots(1, top_n, figsize=(12, 3.2), constrained_layout=True, sharex='row', sharey='row')
+
+    legend_handles = []
+    for mode_idx in range(top_n):
+        ax = axes[mode_idx]
+        for band_cfg in TIMESCALE_BANDS.values():
+            ax.axhspan(*band_cfg['xlim'], color=band_cfg['color'], alpha=band_cfg['alpha'], zorder=0)
+
+        for model in esms:
+            ts_members = row1_timescales.get(model, [])
+            ff_members = row3_forced_fraction.get(model, [])
+            pairs = [(float(ts[mode_idx]), float(ff[mode_idx]))
+                     for ts, ff in zip(ts_members, ff_members)
+                     if ts.size > mode_idx and ff.size > mode_idx]
+            pairs = [(x, y) for x, y in pairs if np.isfinite(x) and x > 0 and np.isfinite(y)]
+            if not pairs:
+                continue
+            xs, ys = zip(*pairs)
+            is_obs = model == obs_model
+            sc = ax.scatter(ys, xs,  # forced fraction on x, timescale on y
+                            color=ESM_COLORS.get(model, 'tab:gray'), marker=method_marker,
+                            s=108 if is_obs else 36,
+                            alpha=1.0 if is_obs else 0.65,
+                            linewidths=0.9 if is_obs else 0.3, edgecolor='none', zorder=3,
+                            label=display_model_name(model))
+            if mode_idx == 0:
+                legend_handles.append(sc)
+
+        ax.set_xlim(0.0, 1.0)
+        ax.grid(True, which='both', alpha=0.25)
+        ax.set_title(f'Mode {mode_idx + 1}', fontsize=FS_TITLE)
+        ax.set_xlabel('Forced Fraction', fontsize=FS_LABEL)
+        if mode_idx == 0:
+            ax.set_ylabel('Time Scale (years)', fontsize=FS_LABEL)
+
+    axes[0].legend(handles=legend_handles, fontsize=FS_TICK, loc='upper left',
+                   framealpha=0.7, title='Model', title_fontsize=FS_TICK)
+
+
+    out_path = os.path.join(
+        results_dir,
+        f'forced_fraction_vs_timescale_{clim_var}_{chosen_method}_sigma{smooth_sigma}.pdf',
+    )
+    fig.savefig(out_path, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    return out_path
+
+
+def main():
+    lag = 3
+    start_year, end_year = 1850, 2014
+
+    lag_suffix, year_suffix = lag_suffix_for(lag), year_suffix_for((start_year, end_year))
+
+    clim_vars = ['tas_ocean']
+    chosen_method = 'PullbackDMDc-3d'
+    top_n = 4
+    dt_years = 1.0 / 12.0
+    smooth_sigma = 12 * 8  # kept for output filename consistency
+
+    base_pred_dir = predictions_dir(year_suffix, lag_suffix)
+    artifact_results_dir = os.path.join(artifact_root, 'evaluation_results', f'results{year_suffix}{lag_suffix}')
+    results_dir = os.path.join(pdf_root, f'results{year_suffix}{lag_suffix}')
+    os.makedirs(results_dir, exist_ok=True)
+
+    for clim_var in clim_vars:
+        acf_path = os.path.join(artifact_results_dir, f'acfs_{clim_var}_{chosen_method}.pkl')
+        if not os.path.exists(acf_path):
+            print(f'Skipping {clim_var}: missing ACF file {acf_path}')
+            continue
+
+        with open(acf_path, 'rb') as fh:
+            acf_data = pickle.load(fh)
+
+        row1_timescales = {}
+        for chosen_model in esms:
+            member_acfs = acf_data.get(chosen_model, [])
+            row1_timescales[chosen_model] = zero_crossing_summary(
+                member_acfs=member_acfs,
+                top_n=top_n,
+                dt_years=dt_years,
+            )
+
+        row3_forced_fraction = gather_forced_fraction(
+            base_pred_dir=base_pred_dir,
+            clim_var=clim_var,
+            chosen_method=chosen_method,
+            top_n=top_n,
+        )
+
+        out_path = plot_forced_fraction_vs_timescale(
+            row1_timescales=row1_timescales,
+            row3_forced_fraction=row3_forced_fraction,
+            clim_var=clim_var,
+            chosen_method=chosen_method,
+            results_dir=results_dir,
+            smooth_sigma=smooth_sigma,
+        )
+        print(f'Saved: {out_path}')
+
+
+if __name__ == '__main__':
+    main()
